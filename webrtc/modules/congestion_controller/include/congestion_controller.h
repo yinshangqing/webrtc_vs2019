@@ -10,22 +10,27 @@
  *  拥塞控制器 (Congestion Controller) - WebRTC网络拥塞控制核心模块
  *
  *  功能概述:
- *  - 拥塞控制器是WebRTC中负责实时调整发送速率的关键组件
- *  - 它协调多个模块：码率控制器(bitrate_controller)、远程码率估计器(remote_bitrate_estimator)、
- *    paced_sender(平滑发送器) 和 packet_router(数据包路由)
- *  - 通过监测网络状态变化(丢包率、RTT等)来估算可用带宽
- *  - 向应用层报告网络状态变化，以便调整视频编码参数
+ *  - 协调多个组件: 码率控制器(BitrateController)、远程带宽估计器(RemoteBitrateEstimator)、
+ *    平滑发送器(PacedSender)和包路由器(PacketRouter)
+ *  - 监测网络状态变化(丢包率、RTT)并估算可用带宽
+ *  - 向应用层报告网络状态,以便调整视频编码参数
  *
- *  核心机制:
- *  1. 基于延迟的带宽估计 (Delay-Based BWE): 通过分析数据包到达时间间隔来检测网络拥塞
- *  2. 基于丢包的带宽估计 (Loss-Based BWE): 通过丢包率来评估网络状况
- *  3. 探测机制 (Probing): 发送探测包来探测网络容量
+ *  核心组件交互:
+ *  1. 接收来自网络的TransportFeedback(传输反馈)
+ *  2. 更新RemoteBitrateEstimator(远程带宽估计器)
+ *  3. 结合CallStats的RTT信息进行拥塞检测
+ *  4. 计算新的带宽估计值
+ *  5. 通过Observer回调通知上层(通常是视频编码器)
  *
- *  工作流程:
- *  - 接收来自网络的反馈(TransportFeedback) - 包括包到达时间、丢包信息等
- *  - 结合CallStats(Call统计信息) - 包括RTT、帧率等
- *  - 通过拥塞算法计算出当前网络的可用带宽
- *  - 通知Observer(通常是视频引擎)网络状态已改变，需要调整码率
+ *  带宽估计策略:
+ *  - 基于延迟的估计(Delay-Based): 检测包间延迟变化
+ *  - 基于丢包的估计(Loss-Based): 根据丢包率调整
+ *  - 探测机制(Probing): 发送探测包测量网络容量
+ *
+ *  主要类:
+ *  - CongestionController: 拥塞控制器主类,协调各组件
+ *  - Observer: 网络状态变化回调接口
+ *  - WrappingBitrateEstimator: 自适应切换带宽估计算法的包装器
  */
 
 #ifndef WEBRTC_MODULES_CONGESTION_CONTROLLER_INCLUDE_CONGESTION_CONTROLLER_H_
@@ -56,6 +61,10 @@ class RemoteBitrateEstimator;
 class RemoteBitrateObserver;
 class TransportFeedbackObserver;
 
+// 拥塞控制器类
+// 协调带宽估计、码率控制和包发送调度
+// 实现了CallStatsObserver接口以接收RTT更新
+// 实现了Module接口以支持定时处理
 class CongestionController : public CallStatsObserver, public Module {
  public:
   // 网络状态变化观察者接口
@@ -68,6 +77,9 @@ class CongestionController : public CallStatsObserver, public Module {
   // - rtt_ms: 往返时延(毫秒)
   class Observer {
    public:
+    // 网络状态已变化回调
+    // 参数: bitrate_bps-当前估计的可用带宽(比特每秒,不包括包头)
+    // fraction_loss-丢包率(0-255), rtt_ms-往返时延(毫秒)
     virtual void OnNetworkChanged(uint32_t bitrate_bps,
                                   uint8_t fraction_loss,  // 0 - 255.
                                   int64_t rtt_ms) = 0;
@@ -130,10 +142,9 @@ class CongestionController : public CallStatsObserver, public Module {
   // 用于判断是否应该继续发送数据
   virtual int64_t GetPacerQueuingDelayMs() const;
 
-  // 获取包路由器和包调度器指针
-  // 包路由器负责将RTCP反馈包和构造的包发送到网络
-  // 包调度器负责平滑发送数据包，避免突发造成网络拥塞
+  // 获取平滑发送器指针
   virtual PacedSender* pacer() { return pacer_.get(); }
+  // 获取包路由器指针(负责将RTCP反馈包和构造的包发送到网络)
   virtual PacketRouter* packet_router() { return packet_router_.get(); }
 
   // 获取传输反馈观察者

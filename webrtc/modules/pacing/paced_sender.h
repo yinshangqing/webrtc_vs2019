@@ -6,6 +6,30 @@
  *  tree. An additional intellectual property rights grant can be found
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
+ *
+ *  平滑发送器 (Paced Sender) - WebRTC中用于平滑发送数据包的核心模块
+ *
+ *  功能概述:
+ *  - 平滑发送: 防止数据包突发发送导致网络拥塞
+ *  - 带宽探测: 主动发送探测包以测量可用带宽
+ *  - 填充数据: 在带宽闲置时发送填充包以维持估计精度
+ *  - 优先级队列: 根据数据包优先级排序发送
+ *
+ *  工作原理:
+ *  1. PacedSender维护一个发送预算(IntervalBudget)
+ *  2. 根据目标码率周期性地增加可发送字节数
+ *  3. 当有足够预算时,从优先级队列取出数据包发送
+ *  4. 如果没有数据包,发送填充字节以维持带宽估计
+ *
+ *  与拥塞控制的关系:
+ *  - PacedSender从CongestionController接收目标码率(通过SetEstimatedBitrate)
+ *  - 发送速度通常是目标码率的2.5倍,以实现时间平滑
+ *  - BitrateProber用于在会话开始时探测实际可用带宽
+ *
+ *  关键常量:
+ *  - kMaxQueueLengthMs: 最大队列延迟(2秒),超过此值CongestionController会报告拥塞
+ *  - kDefaultPaceMultiplier: 默认 pacing 倍数(2.5倍)
+ *  - kMinPacketLimitMs: 最小处理间隔(5ms)
  */
 
 #ifndef WEBRTC_MODULES_PACING_PACED_SENDER_H_
@@ -31,8 +55,11 @@ struct Packet;
 class PacketQueue;
 }  // namespace paced_sender
 
+// 平滑发送器 - 实现数据包的平滑发送和带宽探测
 class PacedSender : public Module, public RtpPacketSender {
  public:
+  // PacketSender - 包发送回调接口
+  // 由PacedSender的调用者实现,用于实际发送数据包
   class PacketSender {
    public:
     // Note: packets sent as a result of a callback should not pass by this
@@ -52,11 +79,15 @@ class PacedSender : public Module, public RtpPacketSender {
     virtual ~PacketSender() {}
   };
 
+  // 预期的最大 pacer 延迟(毫秒)
+  // 如果 ExpectedQueueTimeMs() 超过此值,数据包生产者应该暂停
   // Expected max pacer delay in ms. If ExpectedQueueTimeMs() is higher than
   // this value, the packet producers should wait (eg drop frames rather than
   // encoding them). Bitrate sent may temporarily exceed target set by
   // UpdateBitrate() so that this limit will be upheld.
   static const int64_t kMaxQueueLengthMs;
+  // Pacing速率相对于目标发送率的倍数
+  // 用于计算每个时间间隔可以发送的字节数
   // Pacing-rate relative to our target send rate.
   // Multiplicative factor that is applied to the target bitrate to calculate
   // the number of bytes that can be transmitted per interval.
@@ -64,6 +95,7 @@ class PacedSender : public Module, public RtpPacketSender {
   // overshoots from the encoder.
   static const float kDefaultPaceMultiplier;
 
+  // 探测包的最小尺寸(小于此值的包不参与带宽探测)
   static const size_t kMinProbePacketSize = 200;
 
   PacedSender(Clock* clock,
