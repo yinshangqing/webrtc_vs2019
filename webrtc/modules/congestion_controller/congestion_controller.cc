@@ -6,6 +6,31 @@
  *  tree. An additional intellectual property rights grant can be found
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
+ *
+ *  拥塞控制器实现文件
+ *
+ *  拥塞控制是WebRTC实现实时通信的关键技术。本文件实现了：
+ *
+ *  1. CongestionController主类 - 协调各个子模块
+ *     - BitrateController: 码率控制
+ *     - RemoteBitrateEstimator: 远程带宽估计
+ *     - PacedSender: 平滑发送器
+ *     - PacketRouter: 包路由器
+ *
+ *  2. WrappingBitrateEstimator内部类 - 自适应带宽估计器
+ *     根据RTP头部的扩展字段(AST或TOF)自动选择合适的带宽估计算法
+ *
+ *  核心工作流程:
+ *  1. 接收来自网络的TransportFeedback(传输反馈)
+ *  2. 更新RemoteBitrateEstimator(远程带宽估计器)
+ *  3. 结合CallStats的RTT信息进行拥塞检测
+ *  4. 计算新的带宽估计值
+ *  5. 通过Observer回调通知上层(通常是视频编码器)
+ *
+ *  带宽估计策略:
+ *  - 基于延迟的估计(Delay-Based): 检测包间延迟变化
+ *  - 基于丢包的估计(Loss-Based): 根据丢包率调整
+ *  - 探测机制(Probing): 发送探测包测量网络容量
  */
 
 #include "webrtc/modules/congestion_controller/include/congestion_controller.h"
