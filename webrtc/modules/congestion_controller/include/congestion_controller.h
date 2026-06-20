@@ -6,6 +6,26 @@
  *  tree. An additional intellectual property rights grant can be found
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
+ *
+ *  拥塞控制器 (Congestion Controller) - WebRTC网络拥塞控制核心模块
+ *
+ *  功能概述:
+ *  - 拥塞控制器是WebRTC中负责实时调整发送速率的关键组件
+ *  - 它协调多个模块：码率控制器(bitrate_controller)、远程码率估计器(remote_bitrate_estimator)、
+ *    paced_sender(平滑发送器) 和 packet_router(数据包路由)
+ *  - 通过监测网络状态变化(丢包率、RTT等)来估算可用带宽
+ *  - 向应用层报告网络状态变化，以便调整视频编码参数
+ *
+ *  核心机制:
+ *  1. 基于延迟的带宽估计 (Delay-Based BWE): 通过分析数据包到达时间间隔来检测网络拥塞
+ *  2. 基于丢包的带宽估计 (Loss-Based BWE): 通过丢包率来评估网络状况
+ *  3. 探测机制 (Probing): 发送探测包来探测网络容量
+ *
+ *  工作流程:
+ *  - 接收来自网络的反馈(TransportFeedback) - 包括包到达时间、丢包信息等
+ *  - 结合CallStats(Call统计信息) - 包括RTT、帧率等
+ *  - 通过拥塞算法计算出当前网络的可用带宽
+ *  - 通知Observer(通常是视频引擎)网络状态已改变，需要调整码率
  */
 
 #ifndef WEBRTC_MODULES_CONGESTION_CONTROLLER_INCLUDE_CONGESTION_CONTROLLER_H_
@@ -38,11 +58,14 @@ class TransportFeedbackObserver;
 
 class CongestionController : public CallStatsObserver, public Module {
  public:
-  // Observer class for bitrate changes announced due to change in bandwidth
-  // estimate or due to that the send pacer is full. Fraction loss and rtt is
-  // also part of this callback to allow the observer to optimize its settings
-  // for different types of network environments. The bitrate does not include
-  // packet headers and is measured in bits per second.
+  // 网络状态变化观察者接口
+  // 当带宽估计发生变化、或发送队列满时，会调用此接口通知观察者
+  // 观察者通常是WebRTC的Call层，用于调整视频编码器参数
+  //
+  // 参数说明:
+  // - bitrate_bps: 当前估计的可用带宽(比特每秒)，不包括包头
+  // - fraction_loss: 丢包率 (0-255, 0表示无丢包, 255表示100%丢包)
+  // - rtt_ms: 往返时延(毫秒)
   class Observer {
    public:
     virtual void OnNetworkChanged(uint32_t bitrate_bps,
@@ -52,14 +75,24 @@ class CongestionController : public CallStatsObserver, public Module {
    protected:
     virtual ~Observer() {}
   };
-  // Deprecated
+
+  // 已废弃的构造函数 - 为了向后兼容保留
   // TODO(perkj): Remove once no other clients use this ctor.
   CongestionController(Clock* clock,
                        BitrateObserver* bitrate_observer,
                        RemoteBitrateObserver* remote_bitrate_observer);
+
+  // 推荐使用的构造函数 - 使用新的Observer接口
+  // 参数:
+  // - clock: 时钟引用，用于获取当前时间
+  // - observer: 网络状态变化观察者
+  // - remote_bitrate_observer: 远程带宽估计观察者，接收带宽更新回调
   CongestionController(Clock* clock,
                        Observer* observer,
                        RemoteBitrateObserver* remote_bitrate_observer);
+
+  // 完整构造函数 - 允许注入自定义的PacketRouter和PacedSender
+  // 用于更精细的控制或测试场景
   CongestionController(Clock* clock,
                        Observer* observer,
                        RemoteBitrateObserver* remote_bitrate_observer,
@@ -67,63 +100,111 @@ class CongestionController : public CallStatsObserver, public Module {
                        std::unique_ptr<PacedSender> pacer);
   virtual ~CongestionController();
 
+  // 设置带宽估计的边界值
+  // 这些值通常来自WebRTC的信令层或之前的会话信息
+  //
+  // 参数:
+  // - min_bitrate_bps: 最小允许的带宽估计(最低码率)
+  // - start_bitrate_bps: 初始带宽估计(起始码率)
+  // - max_bitrate_bps: 最大允许的带宽估计(最高码率)
   virtual void SetBweBitrates(int min_bitrate_bps,
                               int start_bitrate_bps,
                               int max_bitrate_bps);
+
+  // 通知拥塞控制器网络状态变化
+  // 例如：当检测到网络断开/恢复时调用
   virtual void SignalNetworkState(NetworkState state);
+
+  // 获取码率控制器实例
+  // 用于与REMB (Receiver Estimated Max Bitrate) 机制交互
   virtual BitrateController* GetBitrateController() const;
+
+  // 获取远程带宽估计器
+  // send_side_bwe: true-使用发送端带宽估计(基于TransportFeedback)
+  //                false-使用接收端带宽估计(传统方式)
   virtual RemoteBitrateEstimator* GetRemoteBitrateEstimator(
       bool send_side_bwe);
+
+  // 获取包调度器的队列延迟
+  // 返回值: 队列中等待发送的数据包的预计等待时间(毫秒)
+  // 用于判断是否应该继续发送数据
   virtual int64_t GetPacerQueuingDelayMs() const;
+
+  // 获取包路由器和包调度器指针
+  // 包路由器负责将RTCP反馈包和构造的包发送到网络
+  // 包调度器负责平滑发送数据包，避免突发造成网络拥塞
   virtual PacedSender* pacer() { return pacer_.get(); }
   virtual PacketRouter* packet_router() { return packet_router_.get(); }
+
+  // 获取传输反馈观察者
+  // 用于向对端发送TransportFeedback消息
   virtual TransportFeedbackObserver* GetTransportFeedbackObserver();
 
-  // SetAllocatedSendBitrateLimits sets bitrates limits imposed by send codec
-  // settings.
-  // |min_send_bitrate_bps| is the total minimum send bitrate required by all
-  // sending streams.  This is the minimum bitrate the PacedSender will use.
-  // Note that CongestionController::OnNetworkChanged can still be called with
-  // a lower bitrate estimate.
-  // |max_padding_bitrate_bps| is the max bitrate the send streams request for
-  // padding. This can be higher than the current network estimate and tells
-  // the PacedSender how much it should max pad unless there is real packets to
-  // send.
+  // 设置由发送端编码器设置施加的码率限制
+  // 这些限制来自视频编码器的实际能力
+  //
+  // 参数:
+  // - min_send_bitrate_bps: 所有发送流所需的最小总码率
+  //   这是PacedSender将使用的最小码率
+  //   注意：即使低于此值，CongestionController::OnNetworkChanged仍可能被调用
+  // - max_padding_bitrate_bps: 发送流请求的最大填充码率
+  //   这可能高于当前网络估计值，用于告诉PacedSender应该最多填充多少
   void SetAllocatedSendBitrateLimits(int min_send_bitrate_bps,
                                      int max_padding_bitrate_bps);
 
+  // 当数据包被发送时被调用
+  // 用于记录发送时间，以便后续计算延迟和带宽
   virtual void OnSentPacket(const rtc::SentPacket& sent_packet);
 
-  // Implements CallStatsObserver.
+  // 实现CallStatsObserver - 当RTT更新时被调用
+  // 将RTT信息传递给远程带宽估计器和传输反馈适配器
   void OnRttUpdate(int64_t avg_rtt_ms, int64_t max_rtt_ms) override;
 
-  // Implements Module.
+  // 实现Module接口 - 返回距离下次处理的时间
   int64_t TimeUntilNextProcess() override;
+
+  // 实现Module接口 - 执行周期性的处理任务
+  // 包括处理码率控制器和远程带宽估计器
   void Process() override;
 
  private:
+  // 初始化拥塞控制器的各个组件
   void Init();
+
+  // 检查是否需要触发网络状态变化回调
+  // 在码率估计、丢包率或RTT发生显著变化时触发
   void MaybeTriggerOnNetworkChanged();
 
+  // 检查发送队列是否已满
+  // 当队列满时，bitrate将报告为0，表示不应发送新数据
   bool IsSendQueueFull() const;
+
+  // 检查网络是否处于断开状态
   bool IsNetworkDown() const;
+
+  // 判断网络参数是否发生了需要报告的变化
+  // 只有当变化超过阈值时才通知观察者，避免频繁回调
   bool HasNetworkParametersToReportChanged(uint32_t bitrate_bps,
                                            uint8_t fraction_loss,
                                            int64_t rtt);
-  Clock* const clock_;
-  Observer* const observer_;
-  const std::unique_ptr<PacketRouter> packet_router_;
-  const std::unique_ptr<PacedSender> pacer_;
-  const std::unique_ptr<RemoteBitrateEstimator> remote_bitrate_estimator_;
-  const std::unique_ptr<BitrateController> bitrate_controller_;
-  RemoteEstimatorProxy remote_estimator_proxy_;
-  TransportFeedbackAdapter transport_feedback_adapter_;
-  int min_bitrate_bps_;
-  rtc::CriticalSection critsect_;
-  uint32_t last_reported_bitrate_bps_ GUARDED_BY(critsect_);
-  uint8_t last_reported_fraction_loss_ GUARDED_BY(critsect_);
-  int64_t last_reported_rtt_ GUARDED_BY(critsect_);
-  NetworkState network_state_ GUARDED_BY(critsect_);
+
+  Clock* const clock_;                                      // 时钟引用
+  Observer* const observer_;                                 // 网络状态观察者
+  const std::unique_ptr<PacketRouter> packet_router_;        // 包路由器
+  const std::unique_ptr<PacedSender> pacer_;                 // 平滑发送器
+  const std::unique_ptr<RemoteBitrateEstimator> remote_bitrate_estimator_;  // 远程带宽估计器
+  const std::unique_ptr<BitrateController> bitrate_controller_;             // 码率控制器
+  RemoteEstimatorProxy remote_estimator_proxy_;              // 远程估计代理(发送端带宽估计用)
+  TransportFeedbackAdapter transport_feedback_adapter_;      // 传输反馈适配器
+
+  int min_bitrate_bps_;                                      // 最小带宽限制
+
+  rtc::CriticalSection critsect_;                            // 线程安全临界区
+  // 以下成员变量受critsect_保护
+  uint32_t last_reported_bitrate_bps_ GUARDED_BY(critsect_);    // 上次报告的带宽
+  uint8_t last_reported_fraction_loss_ GUARDED_BY(critsect_);  // 上次报告的丢包率
+  int64_t last_reported_rtt_ GUARDED_BY(critsect_);             // 上次报告的RTT
+  NetworkState network_state_ GUARDED_BY(critsect_);            // 当前网络状态
 
   RTC_DISALLOW_IMPLICIT_CONSTRUCTORS(CongestionController);
 };
