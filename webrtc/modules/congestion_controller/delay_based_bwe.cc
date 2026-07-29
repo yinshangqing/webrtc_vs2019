@@ -6,6 +6,29 @@
  *  tree. An additional intellectual property rights grant can be found
  *  in the file PATENTS.  All contributing project authors may
  *  be found in the AUTHORS file in the root of the source tree.
+ *
+ *  基于延迟的带宽估计器实现
+ *
+ *  核心算法:
+ *  1. 探测处理 (Probe Processing)
+ *     - 分析探测簇(cluster)的发送和接收时间
+ *     - 计算发送码率和接收码率
+ *     - 如果探测成功，更新带宽估计
+ *
+ *  2. 延迟检测 (Delay Detection)
+ *     - 使用InterArrival计算包间延迟delta
+ *     - OveruseEstimator估计延迟偏移
+ *     - OveruseDetector判断是否过度使用带宽
+ *
+ *  3. 码率控制 (Rate Control)
+ *     - AimdRateControl根据检测结果调整码率
+ *     - 拥塞时乘法减少，畅通时加法增加
+ *
+ *  探测判定标准:
+ *  - 至少需要kMinClusterSize(4)个包才能形成一个有效簇
+ *  - 发送间隔和接收间隔都需要大于最小delta
+ *  - 接收延迟 - 发送延迟 <= 2ms 且 发送延迟 - 接收延迟 <= 5ms
+ *  - 探测码率必须大于当前估计才能更新
  */
 
 #include "webrtc/modules/congestion_controller/delay_based_bwe.h"
